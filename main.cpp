@@ -4,166 +4,268 @@
 #include <sys/mman.h>
 #include <cassert> 
 #include <limits> 
+#include <cstdio>
+#include <stdexcept>
+#include <cstring>
+#include <type_traits>
+class BumpAllocator {
+private:
+    void* base = nullptr;
+    std::size_t capacity;
+    std::size_t offset = 0;
 
-void* base = nullptr;
-std::size_t capacity = 4096;
-std::size_t offset = 0;
+    bool initialize(){
+        // Check if already initialized
+        if(base != nullptr && base != MAP_FAILED) {
+            return false;
+        }
+        // Map memory
+        base = mmap(
+            nullptr,
+            capacity,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
 
-bool initialize() {
-    // Check if already initialized
-    if(base != nullptr && base != MAP_FAILED) {
+        return base != MAP_FAILED;
+    }
+    bool cleanup(){
+        // Check if initialized
+        if(base == nullptr || base == MAP_FAILED){
+            return false;
+        }
+        // Unmap memory
+        if(munmap(base,capacity) == 0){
+            base = nullptr;
+            offset = 0;
+            return true ; 
+        }
+        // Unmapping failed
         return false;
     }
-    // Map memory
-    base = mmap(
-        nullptr,
-        capacity,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0
-    );
 
-    return base != MAP_FAILED;
-}
 
-void* allocate(std::size_t size, std::size_t alignment = 8) {
-
-    // Check initialization
-    if (base == nullptr || base == MAP_FAILED) {
-        return nullptr;
+public:
+    // Delete copy constructor to prevent copying
+    BumpAllocator(const BumpAllocator&) = delete;
+    // Delete copy assignment operator to prevent copying
+    BumpAllocator& operator=(const BumpAllocator&) = delete;
+    // Constructor to initialize the allocator with a given capacity
+    explicit BumpAllocator(std::size_t cap) : capacity(cap) {
+        if(capacity == 0){
+            throw std::invalid_argument("Capacity must be greater than zero");
+        }
+        bool initialized = initialize() ;
+        if(!initialized){
+            throw std::runtime_error("Failed to initialize allocator");
+        }
+    } 
+    // Destructor to clean up the allocated memory
+    ~BumpAllocator() noexcept {
+        // Clean up memory if it was allocated
+        if(base != nullptr && base != MAP_FAILED){
+            bool cleaned = cleanup() ; 
+            // If cleanup fails, print an error message
+            if(!cleaned){
+                std::perror("munmap failed") ; 
+            }
+        }
     }
-    // Check size
-    if (size == 0){
-        return nullptr;
+    // Method to get the current offset in the allocated memory
+    std::size_t getOffset() const {
+        return offset;
     }
-    // Validate alignment
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
-        return nullptr;
+    // Method to get the total capacity of the allocated memory
+    std::size_t getCapacity() const {
+        return capacity;
     }
+    // Method to allocate memory of a given size and alignment
+    void* allocate(std::size_t size, std::size_t alignment = alignof(std::max_align_t)) {
+        // Check initialization
+        if (base == nullptr || base == MAP_FAILED) {
+            return nullptr;
+        }
+        // Check size
+        if (size == 0){
+            return nullptr;
+        }
+        // Validate alignment
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+            return nullptr;
+        }
 
-    // Calculate actual address
-    std::uintptr_t address =
-        reinterpret_cast<std::uintptr_t>(base) + offset;
+        // Calculate actual address
+        std::uintptr_t address =
+            reinterpret_cast<std::uintptr_t>(base) + offset;
 
-    // Calculate padding
-    std::size_t padding =
-        (alignment - (address % alignment)) % alignment;
+        // Calculate padding
+        std::size_t padding =
+            (alignment - (address % alignment)) % alignment;
 
-    // Check available capacity safely
-    if (padding > capacity - offset ||
-        size > capacity - offset - padding) {
-        return nullptr;
+        // Check available capacity safely
+        if (padding > capacity - offset ||
+            size > capacity - offset - padding) {
+            return nullptr;
+        }
+
+        // Skip padding
+        offset += padding;
+
+        // Calculate allocation address
+        void* ptr = static_cast<char*>(base) + offset;
+
+        // Advance cursor
+        offset += size;
+
+        return ptr;
     }
+};
+static_assert(!std::is_copy_constructible_v<BumpAllocator>);
+static_assert(!std::is_copy_assignable_v<BumpAllocator>);
 
-    // Skip padding
-    offset += padding;
 
-    // Calculate allocation address
-    void* ptr = static_cast<char*>(base) + offset;
 
-    // Advance cursor
-    offset += size;
+// Test if the allocator returns nullptr for zero size allocation and does not change the offset
+void test_zero_size() {
+    BumpAllocator allocator(4096);
 
-    return ptr;
-}
-bool cleanup(){
-    // Check if initialized
-    if(base == nullptr || base == MAP_FAILED){
-        return false;
-    }
-    // Unmap memory
-    if(munmap(base,capacity) == 0){
-        base = nullptr;
-        offset = 0;
-        return true ; 
-    }
-    // Unmapping failed
-    return false;
-}
+    void* ptr = allocator.allocate(0);
 
-void test_zero_size(){
-    bool initialized = initialize();
-    assert(initialized);
-    void* ptr = allocate(0);
     assert(ptr == nullptr);
-    assert(offset == 0);
-    bool cleaned = cleanup();
-    assert(cleaned);
+    assert(allocator.getOffset() == 0);
 }
 
+// Test if the allocator correctly aligns allocations and updates the offset
 void test_alignment(){
-    bool initialized = initialize();
-    assert(initialized);
-    void* a = allocate(13,1); 
-    void* b = allocate(20,8); 
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(13,1); 
+    void* b = allocator.allocate(20,8); 
     assert(a != nullptr);
     assert(b != nullptr);
     assert(reinterpret_cast<std::uintptr_t>(b) % 8 == 0);
     assert(reinterpret_cast<std::uintptr_t>(b) - reinterpret_cast<std::uintptr_t>(a) == 16);
-    assert(offset == 36) ; 
-    bool cleaned = cleanup();
-    assert(cleaned);
+    assert(allocator.getOffset() == 36) ; 
 }
 
+// Test if the allocator correctly handles capacity limits and returns nullptr when exceeding capacity
 void test_capacity(){
-    bool initialized = initialize() ; 
-    assert(initialized);
-    void* a = allocate(capacity);
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(allocator.getCapacity());
     assert(a != nullptr);
-    assert(offset == capacity);
-    void* b = allocate(1);
+    assert(allocator.getOffset() == allocator.getCapacity());
+    void* b = allocator.allocate(1);
     assert(b == nullptr);
-    assert(offset == capacity);
-    bool cleaned = cleanup();
-    assert(cleaned);
+    assert(allocator.getOffset() == allocator.getCapacity());
 }
 
+// Test if the allocator correctly handles invalid alignment values and does not change the offset
 void test_invalid_alignment(){
-    bool initialized = initialize() ; 
-    assert(initialized) ; 
-    void* a = allocate(100,0) ; 
-    void* b = allocate(100,3) ; 
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100,0) ; 
+    void* b = allocator.allocate(100,3) ; 
     assert(a == nullptr) ; 
     assert(b == nullptr) ; 
-    assert(offset == 0) ;
-    void* c = allocate(100,16) ; 
+    assert(allocator.getOffset() == 0) ; 
+    void* c = allocator.allocate(100,16) ; 
     assert(c != nullptr) ; 
     assert(reinterpret_cast<std::uintptr_t>(c)%16 == 0) ; 
-    assert(offset == 100) ; 
-    bool cleaned = cleanup() ; 
-    assert(cleaned) ; 
+    assert(allocator.getOffset() == 100) ; 
 }
 
+// Test if the allocator correctly handles overflow scenarios and does not change the offset
 void test_overflow(){
-    bool initialized = initialize() ; 
-    assert(initialized) ; 
-    void* a = allocate(13) ; 
+    BumpAllocator allocator(4096) ;
+    void* a = allocator.allocate(13) ; 
     assert(a != nullptr) ; 
-    std::size_t temp = offset ; 
-    void* b = allocate(std::numeric_limits<std::size_t>::max()) ;
+    std::size_t temp = allocator.getOffset() ; 
+    void* b = allocator.allocate(std::numeric_limits<std::size_t>::max()) ;
     assert(b == nullptr) ; 
-    assert(temp == offset) ; 
-    bool cleaned = cleanup() ; 
-    assert(cleaned) ; 
+    assert(temp == allocator.getOffset()) ; 
 }
 
-void test_lifecycle(){
-    bool initialized = initialize() ; 
-    assert(initialized) ; 
-    initialized = initialize() ; 
-    assert(!initialized) ; 
-    void* a = allocate(100) ; 
-    assert(a != nullptr) ; 
-    bool cleaned = cleanup() ; 
-    assert(cleaned) ; 
-    void* b = allocate(100) ; 
-    assert(b == nullptr) ; 
-    initialized = initialize() ; 
-    assert(initialized) ; 
-    assert(offset == 0); 
-    cleaned = cleanup() ; 
-    assert(cleaned) ; 
+// Test if multiple allocators can coexist and manage their own memory independently
+void test_multiple_allocators() {
+    BumpAllocator a(4096);
+    BumpAllocator b(8192);
+
+    void* p1 = a.allocate(100);
+    void* p2 = b.allocate(200);
+    assert(p1 != nullptr);
+    assert(p2 != nullptr);
+    assert(a.getOffset() == 100);
+    assert(b.getOffset() == 200);
+    assert(p1 != p2) ; 
+    assert(a.getCapacity() == 4096) ;
+    assert(b.getCapacity() == 8192) ;
+}
+
+// Test if the allocator correctly cleans up resources when going out of scope
+void test_raii() {
+    {
+        BumpAllocator allocator(4096);
+
+        void* ptr = allocator.allocate(100);
+        assert(ptr != nullptr);
+
+    } 
+}
+
+// Test if the allocator throws an exception when initialized with zero capacity
+void test_zero_capacity() {
+    bool exceptionThrown = false;
+
+    try {
+        BumpAllocator allocator(0);
+    }
+    catch (const std::invalid_argument&) {
+        exceptionThrown = true;
+    }
+
+    assert(exceptionThrown);
+}
+
+// Test if the allocator correctly handles insufficient padding for alignment and does not change the offset
+void test_insufficient_padding(){
+    BumpAllocator allocator(31) ;
+    void* a = allocator.allocate(29,1) ; 
+    assert(a != nullptr) ;
+    std::size_t temp = allocator.getOffset() ;
+    void* b = allocator.allocate(1,8) ; 
+    assert(b == nullptr) ;
+    assert(temp == allocator.getOffset()) ;
+}
+
+// Test if the allocator correctly handles large alignment requirements and updates the offset accordingly
+void test_large_alignment() {
+    BumpAllocator allocator(16384);
+
+    void* ptr = allocator.allocate(100, 8192);
+
+    assert(ptr != nullptr);
+    assert(reinterpret_cast<std::uintptr_t>(ptr) % 8192 == 0);
+    assert(allocator.getOffset() <= allocator.getCapacity());
+    assert(allocator.getOffset() >= 100);
+}
+
+// Test if the allocator correctly reads and writes data to allocated memory and maintains data integrity
+void test_read_write() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    void* b = allocator.allocate(100);
+    assert(a != nullptr);
+    assert(b != nullptr);
+    std::memset(a, 1, 100);
+    std::memset(b, 1, 100);
+    assert(std::memcmp(a,b,100) == 0) ; 
+    std::memset(b, 2, 100);
+    unsigned char* p1 = static_cast<unsigned char*>(a);
+    unsigned char* p2 = static_cast<unsigned char*>(b);
+    for (std::size_t i = 0; i < 100; ++i) {
+        assert(p1[i] == 1);
+        assert(p2[i] == 2);
+    }
 }
 
 int main() {
@@ -172,7 +274,12 @@ int main() {
     test_capacity();
     test_invalid_alignment();
     test_overflow();
-    test_lifecycle();
+    test_multiple_allocators();
+    test_raii();
+    test_zero_capacity();
+    test_insufficient_padding();
+    test_large_alignment();
+    test_read_write();
 
     std::cout << "All tests passed!\n";
 
