@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <cstring>
 #include <type_traits>
+#include <algorithm>
+#include <new>
 class BumpAllocator {
 private:
     void* base = nullptr;
@@ -45,7 +47,10 @@ private:
         // Unmapping failed
         return false;
     }
-
+    struct BlockHeader {
+        std::size_t size;
+        bool isFree;
+    };
 
 public:
     // Delete copy constructor to prevent copying
@@ -81,44 +86,60 @@ public:
     std::size_t getCapacity() const {
         return capacity;
     }
-    // Method to allocate memory of a given size and alignment
-    void* allocate(std::size_t size, std::size_t alignment = alignof(std::max_align_t)) {
-        // Check initialization
-        if (base == nullptr || base == MAP_FAILED) {
+    void* allocate(std::size_t size,
+               std::size_t alignment = alignof(std::max_align_t)) {
+        // Validate allocator state and requested size
+        if (base == nullptr || base == MAP_FAILED || size == 0) {
             return nullptr;
         }
-        // Check size
-        if (size == 0){
-            return nullptr;
-        }
-        // Validate alignment
+
+        // Validate alignment (must be a nonzero power of two)
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
             return nullptr;
         }
 
-        // Calculate actual address
-        std::uintptr_t address =
+        // Calculate effective alignment
+        const std::size_t effectiveAlignment =
+            std::max(alignment, alignof(BlockHeader));
+
+        // Check available capacity for the header
+        const std::size_t remaining = capacity - offset;
+
+        if (sizeof(BlockHeader) > remaining) {
+            return nullptr;
+        }
+
+        // Calculate current and potential user addresses
+        const std::uintptr_t address =
             reinterpret_cast<std::uintptr_t>(base) + offset;
 
-        // Calculate padding
-        std::size_t padding =
-            (alignment - (address % alignment)) % alignment;
+        const std::uintptr_t userAddress =
+            address + sizeof(BlockHeader);
 
-        // Check available capacity safely
-        if (padding > capacity - offset ||
-            size > capacity - offset - padding) {
+        // Calculate alignment padding
+        const std::size_t padding =
+            (effectiveAlignment - (userAddress % effectiveAlignment))
+            % effectiveAlignment;
+
+        // Check available capacity for padding and user memory
+        if (padding > remaining - sizeof(BlockHeader) ||
+            size > remaining - sizeof(BlockHeader) - padding) {
             return nullptr;
         }
 
         // Skip padding
         offset += padding;
 
-        // Calculate allocation address
+        // Construct block Header
+        new (static_cast<char*>(base) + offset) BlockHeader{size, false};
+        
+        // Move offset past the header
+        offset += sizeof(BlockHeader);
+        
+        // Get the user pointer
         void* ptr = static_cast<char*>(base) + offset;
-
         // Advance cursor
         offset += size;
-
         return ptr;
     }
 };
@@ -145,14 +166,15 @@ void test_alignment(){
     assert(a != nullptr);
     assert(b != nullptr);
     assert(reinterpret_cast<std::uintptr_t>(b) % 8 == 0);
-    assert(reinterpret_cast<std::uintptr_t>(b) - reinterpret_cast<std::uintptr_t>(a) == 16);
-    assert(allocator.getOffset() == 36) ; 
+    assert(reinterpret_cast<std::uintptr_t>(b) - reinterpret_cast<std::uintptr_t>(a) == 32);
+    assert(allocator.getOffset() == 68) ; 
 }
 
 // Test if the allocator correctly handles capacity limits and returns nullptr when exceeding capacity
 void test_capacity(){
     BumpAllocator allocator(4096);
-    void* a = allocator.allocate(allocator.getCapacity());
+    // hardcode the size to 16 bytes less than the capacity to account for the BlockHeader and alignment padding
+    void* a = allocator.allocate(allocator.getCapacity()-16);
     assert(a != nullptr);
     assert(allocator.getOffset() == allocator.getCapacity());
     void* b = allocator.allocate(1);
@@ -171,7 +193,7 @@ void test_invalid_alignment(){
     void* c = allocator.allocate(100,16) ; 
     assert(c != nullptr) ; 
     assert(reinterpret_cast<std::uintptr_t>(c)%16 == 0) ; 
-    assert(allocator.getOffset() == 100) ; 
+    assert(allocator.getOffset() == 116) ; 
 }
 
 // Test if the allocator correctly handles overflow scenarios and does not change the offset
@@ -194,8 +216,8 @@ void test_multiple_allocators() {
     void* p2 = b.allocate(200);
     assert(p1 != nullptr);
     assert(p2 != nullptr);
-    assert(a.getOffset() == 100);
-    assert(b.getOffset() == 200);
+    assert(a.getOffset() == 116);
+    assert(b.getOffset() == 216);
     assert(p1 != p2) ; 
     assert(a.getCapacity() == 4096) ;
     assert(b.getCapacity() == 8192) ;
@@ -228,11 +250,11 @@ void test_zero_capacity() {
 
 // Test if the allocator correctly handles insufficient padding for alignment and does not change the offset
 void test_insufficient_padding(){
-    BumpAllocator allocator(31) ;
+    BumpAllocator allocator(100) ;
     void* a = allocator.allocate(29,1) ; 
     assert(a != nullptr) ;
     std::size_t temp = allocator.getOffset() ;
-    void* b = allocator.allocate(1,8) ; 
+    void* b = allocator.allocate(1,128) ; 
     assert(b == nullptr) ;
     assert(temp == allocator.getOffset()) ;
 }
