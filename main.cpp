@@ -51,6 +51,12 @@ private:
         std::size_t size;
         bool isFree;
     };
+    BlockHeader* getHeader(void* ptr) {
+        return reinterpret_cast<BlockHeader*>(
+            static_cast<char*>(ptr) - sizeof(BlockHeader)
+        );
+    }
+    
 
 public:
     // Delete copy constructor to prevent copying
@@ -142,6 +148,34 @@ public:
         offset += size;
         return ptr;
     }
+    std::size_t getBlockSize(void* ptr) {
+        if (ptr == nullptr) {
+            return 0;
+        }
+        BlockHeader* header = getHeader(ptr);
+        return header->size;
+    }
+    bool isBlockFree(void* ptr) {
+        if (ptr == nullptr) {
+            return false;
+        }
+        BlockHeader* header = getHeader(ptr);
+        return header->isFree;
+    }
+    bool isHeaderAligned(void* ptr) {
+        if(ptr == nullptr) {
+            return false;
+        }
+        BlockHeader* header = getHeader(ptr);
+        std::uintptr_t headerAddress = reinterpret_cast<std::uintptr_t>(header);
+        return headerAddress % alignof(BlockHeader) == 0;
+    }
+    static constexpr std::size_t getHeaderSize() noexcept {
+        return sizeof(BlockHeader);
+    }
+    static constexpr std::size_t getHeaderAlignment() noexcept {
+        return alignof(BlockHeader);
+    }
 };
 static_assert(!std::is_copy_constructible_v<BumpAllocator>);
 static_assert(!std::is_copy_assignable_v<BumpAllocator>);
@@ -158,23 +192,29 @@ void test_zero_size() {
     assert(allocator.getOffset() == 0);
 }
 
-// Test if the allocator correctly aligns allocations and updates the offset
-void test_alignment(){
+// Test allocation alignment and offset calculation
+void test_alignment() {
     BumpAllocator allocator(4096);
-    void* a = allocator.allocate(13,1); 
-    void* b = allocator.allocate(20,8); 
+    const std::size_t headerSize = BumpAllocator::getHeaderSize();
+    const std::size_t effectiveAlignment = std::max(std::size_t{8}, BumpAllocator::getHeaderAlignment());
+    void* a = allocator.allocate(13, 1);
+    void* b = allocator.allocate(20, 8);
     assert(a != nullptr);
     assert(b != nullptr);
+    const std::size_t firstOffset = headerSize + 13;
+    const std::uintptr_t potentialUserAddress = reinterpret_cast<std::uintptr_t>(a) + 13 + headerSize;
+    const std::size_t expectedPadding = (effectiveAlignment - (potentialUserAddress % effectiveAlignment)) % effectiveAlignment;
+    const std::size_t expectedDistance = 13 + expectedPadding + headerSize;
+    const std::size_t expectedOffset = firstOffset + expectedPadding + headerSize + 20;
     assert(reinterpret_cast<std::uintptr_t>(b) % 8 == 0);
-    assert(reinterpret_cast<std::uintptr_t>(b) - reinterpret_cast<std::uintptr_t>(a) == 32);
-    assert(allocator.getOffset() == 68) ; 
+    assert(reinterpret_cast<std::uintptr_t>(b) - reinterpret_cast<std::uintptr_t>(a) == expectedDistance);
+    assert(allocator.getOffset() == expectedOffset);
 }
 
 // Test if the allocator correctly handles capacity limits and returns nullptr when exceeding capacity
 void test_capacity(){
     BumpAllocator allocator(4096);
-    // hardcode the size to 16 bytes less than the capacity to account for the BlockHeader and alignment padding
-    void* a = allocator.allocate(allocator.getCapacity()-16);
+    void* a = allocator.allocate(allocator.getCapacity() - BumpAllocator::getHeaderSize(),1);
     assert(a != nullptr);
     assert(allocator.getOffset() == allocator.getCapacity());
     void* b = allocator.allocate(1);
@@ -193,7 +233,7 @@ void test_invalid_alignment(){
     void* c = allocator.allocate(100,16) ; 
     assert(c != nullptr) ; 
     assert(reinterpret_cast<std::uintptr_t>(c)%16 == 0) ; 
-    assert(allocator.getOffset() == 116) ; 
+    assert(allocator.getOffset() == 100 + BumpAllocator::getHeaderSize()) ; 
 }
 
 // Test if the allocator correctly handles overflow scenarios and does not change the offset
@@ -216,8 +256,8 @@ void test_multiple_allocators() {
     void* p2 = b.allocate(200);
     assert(p1 != nullptr);
     assert(p2 != nullptr);
-    assert(a.getOffset() == 116);
-    assert(b.getOffset() == 216);
+    assert(a.getOffset() == 100 + BumpAllocator::getHeaderSize());
+    assert(b.getOffset() == 200 + BumpAllocator::getHeaderSize());
     assert(p1 != p2) ; 
     assert(a.getCapacity() == 4096) ;
     assert(b.getCapacity() == 8192) ;
@@ -290,6 +330,55 @@ void test_read_write() {
     }
 }
 
+void test_block_size(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    assert(a != nullptr);
+    void* b = allocator.allocate(200);
+    assert(b != nullptr);
+    void* c = allocator.allocate(50);
+    assert(c != nullptr);
+    assert(allocator.getBlockSize(a) == 100);
+    assert(allocator.getBlockSize(b) == 200);
+    assert(allocator.getBlockSize(c) == 50);
+    assert(allocator.getBlockSize(nullptr) == 0);
+}
+
+void test_block_status(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    assert(a != nullptr);
+    void* b = allocator.allocate(200);
+    assert(b != nullptr);
+    void* c = allocator.allocate(50);
+    assert(c != nullptr);
+    assert(!allocator.isBlockFree(a));
+    assert(!allocator.isBlockFree(b));
+    assert(!allocator.isBlockFree(c));
+    assert(!allocator.isBlockFree(nullptr));
+}
+
+void test_header_alignment() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(13,1) ; 
+    void* b = allocator.allocate(25,4) ; 
+    void* c = allocator.allocate(37,16) ; 
+    void* d = allocator.allocate(50,128) ;
+    assert(a != nullptr) ;
+    assert(b != nullptr) ;
+    assert(c != nullptr) ;
+    assert(d != nullptr) ;
+    assert(allocator.isHeaderAligned(a)) ;
+    assert(allocator.isHeaderAligned(b)) ;
+    assert(allocator.isHeaderAligned(c)) ;
+    assert(allocator.isHeaderAligned(d)) ;
+    assert(reinterpret_cast<std::uintptr_t>(a) % 1 == 0);
+    assert(reinterpret_cast<std::uintptr_t>(b) % 4 == 0);
+    assert(reinterpret_cast<std::uintptr_t>(c) % 16 == 0);
+    assert(reinterpret_cast<std::uintptr_t>(d) % 128 == 0);
+    assert(!allocator.isHeaderAligned(nullptr));
+}
+
 int main() {
     test_zero_size();
     test_alignment();
@@ -302,7 +391,9 @@ int main() {
     test_insufficient_padding();
     test_large_alignment();
     test_read_write();
-
+    test_block_size();
+    test_block_status();
+    test_header_alignment() ; 
     std::cout << "All tests passed!\n";
 
     return 0;
