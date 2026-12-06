@@ -1,0 +1,15 @@
+# Build artifacts
+build/
+cmake-build-*/
+*.o
+*.a
+*.out
+*.bin
+
+# Editor and extension files
+.cph/
+.vscode/
+.idea/
+
+# macOS files
+.DS_Store
