@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <algorithm>
 #include <new>
+#include <string>
 class BumpAllocator {
 private:
     void* base = nullptr;
@@ -42,19 +43,49 @@ private:
         if(munmap(base,capacity) == 0){
             base = nullptr;
             offset = 0;
+            head = nullptr;
+            tail = nullptr;
             return true ; 
         }
         // Unmapping failed
         return false;
     }
+    // Structure to represent the header of each allocated block
     struct BlockHeader {
-        std::size_t size;
+        std::size_t size; // Payload capacity of the block
         bool isFree;
+        BlockHeader* next;
     };
-    BlockHeader* getHeader(void* ptr) {
-        return reinterpret_cast<BlockHeader*>(
-            static_cast<char*>(ptr) - sizeof(BlockHeader)
-        );
+    // Pointers to the head and tail of the linked list of block headers
+    BlockHeader* head = nullptr;
+    BlockHeader* tail = nullptr;
+    // Method to find a free block that fits the requested size and alignment
+    BlockHeader* findFreeBlock(std::size_t size,std::size_t alignment) {
+        BlockHeader* current = head;
+        while(current != nullptr) {
+            // Check if the block is free and large enough
+            if(current->isFree && current->size >= size){
+               std::uintptr_t userAddress = reinterpret_cast<std::uintptr_t>(current) + sizeof(BlockHeader);
+               // Check if the user address is aligned
+               if(userAddress % alignment == 0) {
+                    return current;
+                }
+            }
+            current = current->next;
+        }
+        return nullptr;
+    }
+    // Method to find the block header corresponding to a given user pointer
+    BlockHeader* findBlock(void* ptr){
+        BlockHeader* current = head ; 
+        while(current != nullptr){
+            void* userPtr = reinterpret_cast<char*>(current) + sizeof(BlockHeader);
+            if(ptr == userPtr){
+                return current ; 
+            }
+            current = current->next ;
+        }
+        return nullptr ;
     }
     
 
@@ -92,8 +123,7 @@ public:
     std::size_t getCapacity() const {
         return capacity;
     }
-    void* allocate(std::size_t size,
-               std::size_t alignment = alignof(std::max_align_t)) {
+    void* allocate(std::size_t size, std::size_t alignment = alignof(std::max_align_t)) {
         // Validate allocator state and requested size
         if (base == nullptr || base == MAP_FAILED || size == 0) {
             return nullptr;
@@ -107,7 +137,13 @@ public:
         // Calculate effective alignment
         const std::size_t effectiveAlignment =
             std::max(alignment, alignof(BlockHeader));
-
+        // Find a free block that fits the requested size and alignment
+        BlockHeader* freeBlock = findFreeBlock(size, effectiveAlignment);
+        // If a suitable free block is found, mark it as used and return the user pointer else continue with allocation
+        if(freeBlock != nullptr) {
+            freeBlock->isFree = false;
+            return static_cast<void*>(reinterpret_cast<char*>(freeBlock) + sizeof(BlockHeader));
+        }
         // Check available capacity for the header
         const std::size_t remaining = capacity - offset;
 
@@ -123,10 +159,7 @@ public:
             address + sizeof(BlockHeader);
 
         // Calculate alignment padding
-        const std::size_t padding =
-            (effectiveAlignment - (userAddress % effectiveAlignment))
-            % effectiveAlignment;
-
+        const std::size_t padding = (effectiveAlignment - (userAddress % effectiveAlignment)) % effectiveAlignment;
         // Check available capacity for padding and user memory
         if (padding > remaining - sizeof(BlockHeader) ||
             size > remaining - sizeof(BlockHeader) - padding) {
@@ -137,8 +170,16 @@ public:
         offset += padding;
 
         // Construct block Header
-        new (static_cast<char*>(base) + offset) BlockHeader{size, false};
-        
+        BlockHeader* header = new (static_cast<char*>(base) + offset) BlockHeader{size, false, nullptr};
+        // Link the new header into the list
+        if(tail != nullptr) {
+            tail->next = header;
+        }
+        tail = header;
+        // Set head if it's the first allocation
+        if(head == nullptr) {
+            head = header;
+        }
         // Move offset past the header
         offset += sizeof(BlockHeader);
         
@@ -148,35 +189,73 @@ public:
         offset += size;
         return ptr;
     }
+    // Method to retrieve the size of the allocated block corresponding to a given pointer
     std::size_t getBlockSize(void* ptr) {
         if (ptr == nullptr) {
             return 0;
         }
-        BlockHeader* header = getHeader(ptr);
+        const BlockHeader* header = findBlock(ptr);
+        if(header == nullptr){
+            throw std::invalid_argument("Invalid pointer");
+        }
         return header->size;
     }
+    // Method to check if the block corresponding to a given pointer is free
     bool isBlockFree(void* ptr) {
         if (ptr == nullptr) {
             return false;
         }
-        BlockHeader* header = getHeader(ptr);
+        const BlockHeader* header = findBlock(ptr);
+        if(header == nullptr){
+            throw std::invalid_argument("Invalid pointer");
+        }
         return header->isFree;
     }
+    // Method to check if the header corresponding to a given pointer is aligned
     bool isHeaderAligned(void* ptr) {
         if(ptr == nullptr) {
             return false;
         }
-        BlockHeader* header = getHeader(ptr);
+        const BlockHeader* header = findBlock(ptr);
+        if(header == nullptr){
+            throw std::invalid_argument("Invalid pointer");
+        }
         std::uintptr_t headerAddress = reinterpret_cast<std::uintptr_t>(header);
         return headerAddress % alignof(BlockHeader) == 0;
     }
+    // Static method to get the size of the block header
     static constexpr std::size_t getHeaderSize() noexcept {
         return sizeof(BlockHeader);
     }
+    // Static method to get the alignment requirement of the block header
     static constexpr std::size_t getHeaderAlignment() noexcept {
         return alignof(BlockHeader);
     }
+    // Method to deallocate a block of memory corresponding to a given pointer
+    void deallocate(void* ptr) {
+        if(ptr == nullptr){
+            return ; 
+        }
+        BlockHeader* header = findBlock(ptr) ; 
+        if(header == nullptr){
+            throw std::invalid_argument("Invalid pointer");
+        }
+        if(header->isFree){
+            throw std::logic_error("Double free detected") ;
+        }
+        header->isFree = true ; 
+    }
+    std::size_t getBlockCount() const {
+        std::size_t count = 0 ; 
+        const BlockHeader* current = head ;
+        while(current != nullptr){
+            count++ ;
+            current = current->next ;
+        }
+        return count ;
+    }
 };
+
 static_assert(!std::is_copy_constructible_v<BumpAllocator>);
 static_assert(!std::is_copy_assignable_v<BumpAllocator>);
 
@@ -233,7 +312,10 @@ void test_invalid_alignment(){
     void* c = allocator.allocate(100,16) ; 
     assert(c != nullptr) ; 
     assert(reinterpret_cast<std::uintptr_t>(c)%16 == 0) ; 
-    assert(allocator.getOffset() == 100 + BumpAllocator::getHeaderSize()) ; 
+    const std::size_t headerSize = BumpAllocator::getHeaderSize();
+    const std::size_t effectiveAlignment = std::max(std::size_t{16}, BumpAllocator::getHeaderAlignment());
+    const std::size_t expectedPadding = (effectiveAlignment - (headerSize % effectiveAlignment)) % effectiveAlignment;
+    assert(allocator.getOffset() == expectedPadding + headerSize + 100);
 }
 
 // Test if the allocator correctly handles overflow scenarios and does not change the offset
@@ -252,8 +334,8 @@ void test_multiple_allocators() {
     BumpAllocator a(4096);
     BumpAllocator b(8192);
 
-    void* p1 = a.allocate(100);
-    void* p2 = b.allocate(200);
+    void* p1 = a.allocate(100,1);
+    void* p2 = b.allocate(200,1);
     assert(p1 != nullptr);
     assert(p2 != nullptr);
     assert(a.getOffset() == 100 + BumpAllocator::getHeaderSize());
@@ -379,7 +461,255 @@ void test_header_alignment() {
     assert(!allocator.isHeaderAligned(nullptr));
 }
 
-int main() {
+void test_deallocate() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    assert(a != nullptr);
+    void* b = allocator.allocate(200);
+    assert(b != nullptr);
+    void* c = allocator.allocate(50);
+    assert(c != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(b);
+    assert(allocator.getBlockSize(b) == 200);
+    assert(allocator.getOffset() == previousOffset);
+    assert(allocator.isBlockFree(b));
+    assert(!allocator.isBlockFree(a));
+    assert(!allocator.isBlockFree(c));
+    allocator.deallocate(nullptr);
+    assert(allocator.getOffset() == previousOffset);
+}
+
+void test_block_count() {
+    BumpAllocator allocator(4096);
+    assert(allocator.getBlockCount() == 0);
+    void* a = allocator.allocate(100) ; 
+    assert(a != nullptr) ;
+    assert(allocator.getBlockCount() == 1);
+    void* b = allocator.allocate(200) ;
+    assert(b != nullptr) ;
+    assert(allocator.getBlockCount() == 2);
+    void* c = allocator.allocate(50) ;
+    assert(c != nullptr) ;
+    assert(allocator.getBlockCount() == 3);
+    allocator.deallocate(b) ;
+    assert(allocator.getBlockCount() == 3);
+    void* d = allocator.allocate(3000) ; 
+    assert(d != nullptr) ;
+    assert(allocator.getBlockCount() == 4);
+    void* e = allocator.allocate(1000) ; 
+    assert(e == nullptr) ;
+    assert(allocator.getBlockCount() == 4);
+}
+
+void test_memory_reuse() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    assert(a != nullptr);
+    void* b = allocator.allocate(200);
+    assert(b != nullptr);
+    void* c = allocator.allocate(50);
+    assert(c != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(b);
+    assert(allocator.isBlockFree(b));
+    void* d = allocator.allocate(150);
+    assert(d != nullptr);
+    assert(d == b);
+    assert(allocator.getOffset() == previousOffset);
+    assert(!allocator.isBlockFree(d));
+    assert(allocator.getBlockCount() == 3);
+    assert(allocator.getBlockSize(d) == 200);
+}
+
+void test_first_fit() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    assert(a != nullptr);
+    void* b = allocator.allocate(500);
+    assert(b != nullptr);
+    void* c = allocator.allocate(300);
+    assert(c != nullptr);
+    void* d = allocator.allocate(600);
+    assert(d != nullptr);
+    allocator.deallocate(b);
+    allocator.deallocate(c);
+    allocator.deallocate(d);
+    const std::size_t previousOffset = allocator.getOffset();
+    void* e = allocator.allocate(150);
+    assert(e != nullptr);
+    assert(e == b);
+    assert(allocator.getOffset() == previousOffset);
+    assert(!allocator.isBlockFree(e));
+    assert(allocator.isBlockFree(c));
+    assert(allocator.isBlockFree(d));
+    assert(allocator.getBlockCount() == 4);
+}
+
+void test_insufficient_block_size(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    assert(a != nullptr);
+    void* b = allocator.allocate(50);
+    assert(b != nullptr);
+    void* c = allocator.allocate(200);
+    assert(c != nullptr);
+    allocator.deallocate(b);
+    allocator.deallocate(c);
+    const std::size_t previousOffset = allocator.getOffset();
+    void* d = allocator.allocate(150);
+    assert(d != nullptr);
+    assert(d == c);
+    assert(allocator.getOffset() == previousOffset);
+    assert(!allocator.isBlockFree(d));
+    assert(allocator.isBlockFree(b));
+    assert(allocator.getBlockCount() == 3);
+    assert(allocator.getBlockSize(d) == 200);
+}
+
+void test_reuse_alignment() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100,1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(200,64);
+    assert(b != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    assert(reinterpret_cast<std::uintptr_t>(a) % 64 != 0);
+    assert(reinterpret_cast<std::uintptr_t>(b) % 64 == 0);
+    allocator.deallocate(a);
+    allocator.deallocate(b);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.isBlockFree(b));
+    assert(allocator.getOffset() == previousOffset);
+    void* c = allocator.allocate(50,64);
+    assert(c != nullptr);
+    assert(c == b);
+    assert(allocator.getOffset() == previousOffset);
+    assert(!allocator.isBlockFree(c));
+    assert(allocator.getBlockCount() == 2);
+    assert(allocator.isBlockFree(a));
+    assert(reinterpret_cast<std::uintptr_t>(c) % 64 == 0);
+}
+
+void test_reuse_when_full() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(allocator.getCapacity() - BumpAllocator::getHeaderSize(), 1);
+    assert(a != nullptr);
+    assert(allocator.getOffset() == allocator.getCapacity());
+    void* b = allocator.allocate(1, 1);
+    assert(b == nullptr);
+    allocator.deallocate(a);
+    assert(allocator.isBlockFree(a));
+    void* c = allocator.allocate(100,1) ; 
+    assert(c != nullptr) ;
+    assert(c == a) ;
+    assert(allocator.getOffset() == allocator.getCapacity());
+    assert(!allocator.isBlockFree(c));
+    assert(allocator.getBlockCount() == 1);
+}
+
+void test_double_free() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(100);
+    const std::size_t previousOffset = allocator.getOffset();
+    assert(a != nullptr);
+    allocator.deallocate(a);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    bool exceptionThrown = false;
+    try {
+        allocator.deallocate(a);
+    } catch (const std::logic_error& e) {
+        exceptionThrown = true;
+        assert(std::string(e.what()) == "Double free detected");
+    }
+    assert(exceptionThrown);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.getOffset() == previousOffset);
+}
+
+void test_invalid_pointer() {
+    BumpAllocator allocator(4096) ; 
+    void* a = allocator.allocate(100) ;
+    const std::size_t previousOffset = allocator.getOffset();
+    assert(a != nullptr) ;
+    bool exceptionThrown = false ;
+    try {
+        allocator.deallocate(static_cast<char*>(a) + 50) ;
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true ;
+        assert(std::string(e.what()) == "Invalid pointer") ;
+    }
+    assert(exceptionThrown) ;
+    assert(allocator.getOffset() == previousOffset) ;
+    assert(!allocator.isBlockFree(a)) ;
+    assert(allocator.getBlockCount() == 1) ;
+    BumpAllocator allocator2(4096) ;
+    void* b = allocator2.allocate(100) ;
+    assert(b != nullptr) ;
+    exceptionThrown = false ;
+    try {
+        allocator.deallocate(b) ;
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true ;
+        assert(std::string(e.what()) == "Invalid pointer") ;
+    }
+    assert(exceptionThrown) ;
+    assert(allocator.getOffset() == previousOffset) ;
+    assert(!allocator2.isBlockFree(b)) ;
+    assert(allocator2.getBlockCount() == 1) ;
+    int dummy ;
+    exceptionThrown = false ;
+    try {
+        allocator.deallocate(&dummy) ;
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true ;
+        assert(std::string(e.what()) == "Invalid pointer") ;
+    }
+    assert(exceptionThrown) ;
+    assert(allocator.getOffset() == previousOffset) ;
+    assert(!allocator.isBlockFree(a)) ;
+    assert(allocator.getBlockCount() == 1) ;
+}
+
+void test_invalid_metadata_access() {
+    BumpAllocator allocator(4096) ; 
+    void* a = allocator.allocate(100) ;
+    const std::size_t previousOffset = allocator.getOffset();
+    assert(a != nullptr) ;
+    int dummy = 0 ;
+    bool exceptionThrown = false ;
+    try {
+        allocator.getBlockSize(&dummy) ;
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true ;
+        assert(std::string(e.what()) == "Invalid pointer") ;
+    }
+    assert(exceptionThrown) ;
+    exceptionThrown = false ;
+    try {
+        allocator.isBlockFree(&dummy) ;
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true ;
+        assert(std::string(e.what()) == "Invalid pointer") ;
+    }
+    assert(exceptionThrown) ;
+    exceptionThrown = false ;
+    try {
+        allocator.isHeaderAligned(&dummy) ;
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true ;
+        assert(std::string(e.what()) == "Invalid pointer") ;
+    }
+    assert(exceptionThrown) ;
+    assert(allocator.getOffset() == previousOffset) ;
+    assert(!allocator.isBlockFree(a)) ;
+    assert(allocator.getBlockCount() == 1) ;
+    assert(allocator.getBlockSize(a) == 100);
+}
+
+void tester(){
     test_zero_size();
     test_alignment();
     test_capacity();
@@ -393,7 +723,21 @@ int main() {
     test_read_write();
     test_block_size();
     test_block_status();
+    test_deallocate();
+    test_block_count();
     test_header_alignment() ; 
+    test_memory_reuse() ;
+    test_first_fit() ;
+    test_insufficient_block_size() ;
+    test_reuse_alignment() ;
+    test_reuse_when_full() ;
+    test_double_free() ;
+    test_invalid_pointer() ;
+    test_invalid_metadata_access() ;
+}
+
+int main() {
+    tester();
     std::cout << "All tests passed!\n";
 
     return 0;
