@@ -121,6 +121,36 @@ private:
             tail = newBlock;
         }
     }
+    // Method to merge adjacent free blocks
+    void mergeBlocks(BlockHeader* block) {
+        if(block == nullptr) return ; 
+        if(block->isFree == false) return ;
+        if(block->next == nullptr) return ;
+        if(block->next->isFree == false) return ;
+        BlockHeader* nextBlock = block->next;
+        if(tail == nextBlock) {
+            tail = block ; 
+        }
+        block->size = 
+            (reinterpret_cast<std::uintptr_t>(nextBlock) - reinterpret_cast<std::uintptr_t>(block)) + nextBlock->size; 
+        block->next = nextBlock->next ;
+        nextBlock->~BlockHeader();
+    }
+    
+    // Method to coalesce adjacent free blocks in the linked list
+    void coalesce(BlockHeader* block) {
+        if(block == nullptr) return ;
+        if(block->isFree == false) return ;
+        BlockHeader* current = head ;
+        mergeBlocks(block) ;
+        while(current != nullptr){
+            if(current-> next == block && current->isFree){
+                mergeBlocks(current) ; 
+                break ; 
+            }
+            current = current->next ;
+        }
+    }
 
 public:
     // Delete copy constructor to prevent copying
@@ -275,6 +305,9 @@ public:
     static constexpr std::size_t getHeaderAlignment() noexcept {
         return alignof(BlockHeader);
     }
+
+    
+
     // Method to deallocate a block of memory corresponding to a given pointer
     void deallocate(void* ptr) {
         if(ptr == nullptr){
@@ -287,7 +320,8 @@ public:
         if(header->isFree){
             throw std::logic_error("Double free detected") ;
         }
-        header->isFree = true ; 
+        header->isFree = true ;
+        coalesce(header); 
     }
     std::size_t getBlockCount() const {
         std::size_t count = 0 ; 
@@ -583,7 +617,6 @@ void test_first_fit() {
     void* d = allocator.allocate(600);
     assert(d != nullptr);
     allocator.deallocate(b);
-    allocator.deallocate(c);
     allocator.deallocate(d);
     const std::size_t previousOffset = allocator.getOffset();
     void* e = allocator.allocate(150);
@@ -591,7 +624,7 @@ void test_first_fit() {
     assert(e == b);
     assert(allocator.getOffset() == previousOffset);
     assert(!allocator.isBlockFree(e));
-    assert(allocator.isBlockFree(c));
+    assert(!allocator.isBlockFree(c));
     assert(allocator.isBlockFree(d));
     assert(allocator.getBlockCount() == 5);
 }
@@ -603,6 +636,8 @@ void test_insufficient_block_size(){
     assert(a != nullptr);
     void* b = allocator.allocate(50);
     assert(b != nullptr);
+    void* separator = allocator.allocate(100);
+    assert(separator != nullptr);
     void* c = allocator.allocate(200);
     assert(c != nullptr);
     allocator.deallocate(b);
@@ -614,7 +649,7 @@ void test_insufficient_block_size(){
     assert(allocator.getOffset() == previousOffset);
     assert(!allocator.isBlockFree(d));
     assert(allocator.isBlockFree(b));
-    assert(allocator.getBlockCount() == 4);
+    assert(allocator.getBlockCount() == 5);
     assert(allocator.getBlockSize(d) == 152);
 }
 
@@ -623,6 +658,8 @@ void test_reuse_alignment() {
     BumpAllocator allocator(4096);
     void* a = allocator.allocate(100,1);
     assert(a != nullptr);
+    void* separator = allocator.allocate(100,1);
+    assert(separator != nullptr);
     void* b = allocator.allocate(200,64);
     assert(b != nullptr);
     const std::size_t previousOffset = allocator.getOffset();
@@ -638,8 +675,9 @@ void test_reuse_alignment() {
     assert(c == b);
     assert(allocator.getOffset() == previousOffset);
     assert(!allocator.isBlockFree(c));
-    assert(allocator.getBlockCount() == 3);
+    assert(allocator.getBlockCount() == 4);
     assert(allocator.isBlockFree(a));
+    assert(!allocator.isBlockFree(separator));
     assert(reinterpret_cast<std::uintptr_t>(c) % 64 == 0);
 }
 
@@ -993,36 +1031,259 @@ void test_split_data_integrity() {
     assert(allocator.getOffset() == previousOffset);
 }
 
+// Test basic forward coalescing functionality of the allocator
+void test_forward_coalescing(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128,1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256,1);
+    assert(b != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(b);
+    allocator.deallocate(a);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    assert(allocator.getBlockSize(a) == 128 + 256 + BumpAllocator::getHeaderSize());
+}
+
+
+// Test basic backward coalescing functionality of the allocator
+void test_backward_coalescing(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128,1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256,1);
+    assert(b != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(a);
+    allocator.deallocate(b);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    assert(allocator.getBlockSize(a) == 128 + 256 + BumpAllocator::getHeaderSize());
+}
+
+// Test coalescing of three adjacent blocks in the allocator
+void test_three_block_coalescing() {
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128, 1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256, 1);
+    assert(b != nullptr);
+    void* c = allocator.allocate(384, 1);
+    assert(c != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(a);
+    allocator.deallocate(c);
+    assert(allocator.getBlockCount() == 3);
+    allocator.deallocate(b);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    assert(allocator.getBlockSize(a) == 128 + 256 + 384 + 2 * BumpAllocator::getHeaderSize());
+}
+
+// Test coalescing of two adjacent blocks with padding due to alignment requirements
+void test_coalescing_padding(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(101, 1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256, 1);
+    assert(b != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    const std::size_t alignment = BumpAllocator::getHeaderAlignment();
+    const std::size_t padding = (alignment - (101 % alignment)) % alignment;
+    allocator.deallocate(b);
+    allocator.deallocate(a);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    assert(allocator.getBlockSize(a) == 101 + padding + 256 + BumpAllocator::getHeaderSize());
+}
+
+// Test coalescing of two adjacent blocks and reusing the coalesced block for a larger allocation
+void test_coalesced_block_reuse(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128, 1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256, 1);
+    assert(b != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(a);
+    allocator.deallocate(b);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    void* c = allocator.allocate(300,1) ; 
+    assert(c != nullptr) ;
+    assert(c == a) ;
+    assert(!allocator.isBlockFree(c)) ;
+    assert(allocator.getBlockCount() == 2) ;
+    const std::size_t align = BumpAllocator::getHeaderAlignment() ;
+    assert(allocator.getBlockSize(c) == 300 + ( align - (300 % align)) % align) ;
+}
+
+// Test coalescing of two adjacent blocks and updating the tail pointer correctly after coalescing
+void test_coalescing_tail_update(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128, 1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256, 1);
+    assert(b != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    allocator.deallocate(a);
+    allocator.deallocate(b);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    void* c = allocator.allocate(512,1) ;
+    assert(c != nullptr) ;
+    assert(c != a) ;
+    assert(!allocator.isBlockFree(c)) ;
+    assert(allocator.getBlockCount() == 2) ;
+    assert(allocator.getBlockSize(c) == 512) ;
+    assert(allocator.getOffset() > previousOffset) ;
+    assert(allocator.isBlockFree(a)) ;
+}
+
+void test_coalesced_invalid_pointer(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128, 1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(256, 1);
+    assert(b != nullptr);
+    allocator.deallocate(a);
+    allocator.deallocate(b);
+    const std::size_t previousOffset = allocator.getOffset();
+    const std::size_t previousSize = allocator.getBlockSize(a);
+    bool exceptionThrown = false;
+    try {
+        allocator.deallocate(b) ; 
+    } catch (const std::invalid_argument& e) {
+        exceptionThrown = true;
+        assert(std::string(e.what()) == "Invalid pointer");
+    }
+    assert(exceptionThrown);
+    assert(allocator.getBlockCount() == 1);
+    assert(allocator.isBlockFree(a));
+    assert(allocator.getOffset() == previousOffset);
+    assert(allocator.getBlockSize(a) == previousSize) ;
+}
+
+void test_coalescing_data_integrity(){
+    BumpAllocator allocator(4096);
+    void* a = allocator.allocate(128, 1);
+    assert(a != nullptr);
+    void* b = allocator.allocate(128, 1);
+    assert(b != nullptr);
+    void* c = allocator.allocate(128, 1);
+    assert(c != nullptr);
+    void* d = allocator.allocate(128, 1);
+    assert(d != nullptr);
+    const std::size_t previousOffset = allocator.getOffset();
+    std::memset(a, 1, 128);
+    std::memset(d,2,128) ; 
+    allocator.deallocate(b);
+    allocator.deallocate(c);
+    assert(allocator.getBlockCount() == 3);
+    void* e = allocator.allocate(256,1) ;
+    assert(allocator.getOffset() == previousOffset);
+    assert(e != nullptr) ;
+    assert(e == b) ;
+    assert(!allocator.isBlockFree(e)) ;
+    assert(allocator.getBlockCount() == 3) ;
+    std::memset(e, 3, 256);
+    for (std::size_t i = 0; i < 128; ++i) {
+        assert(static_cast<unsigned char*>(a)[i] == 1);
+        assert(static_cast<unsigned char*>(d)[i] == 2);
+    }
+    for (std::size_t i = 0; i < 256; ++i) {
+        assert(static_cast<unsigned char*>(e)[i] == 3);
+    }
+    assert(!allocator.isBlockFree(a));
+    assert(!allocator.isBlockFree(d));
+    assert(!allocator.isBlockFree(e));
+}
+
 void tester(){
+    std::cout << 1 ; 
     test_zero_size();
+    std::cout << 2 ;
     test_alignment();
+    std::cout << 3 ;
     test_capacity();
+    std::cout << 4 ;
     test_invalid_alignment();
+    std::cout << 5 ;
     test_overflow();
+    std::cout << 6 ;
     test_multiple_allocators();
+    std::cout << 7 ;
     test_raii();
+    std::cout << 8 ;
     test_zero_capacity();
+    std::cout << 9 ;
     test_insufficient_padding();
+    std::cout << 10 ;
     test_large_alignment();
+    std::cout << 11 ;
     test_read_write();
+    std::cout << 12 ;
     test_block_size();
+    std::cout << 13 ;
     test_block_status();
+    std::cout << 14 ;
     test_deallocate();
+    std::cout << 15 ;
     test_block_count();
-    test_header_alignment() ; 
+    std::cout << 16 ;
+    test_header_alignment() ;   
+    std::cout << 17 ;
     test_memory_reuse() ;
+    std::cout << 18 ;
     test_first_fit() ;
+    std::cout << 19 ;
     test_insufficient_block_size() ;
+    std::cout << 20 ;
     test_reuse_alignment() ;
+    std::cout << 21 ;
     test_reuse_when_full() ;
+    std::cout << 22 ;
     test_double_free() ;
+    std::cout << 23 ;
     test_invalid_pointer() ;
+    std::cout << 24 ;
     test_invalid_metadata_access() ;
+    std::cout << 25 ;
     test_block_splitting() ;
+    std::cout << 26 ;
     test_split_block_reuse() ;
+    std::cout << 27 ;
     test_no_split_insufficient_space() ;
+    std::cout << 28 ;
     test_split_exact_threshold() ;
+    std::cout << 29 ;
     test_split_alignment() ;
+    std::cout << 30 ;
+    test_split_tail_update() ;
+    std::cout << 31 ;
+    test_split_data_integrity() ;
+    std::cout << 32 ;
+    test_forward_coalescing() ;
+    std::cout << 33 ;
+    test_backward_coalescing() ;
+    std::cout << 34 ;
+    test_three_block_coalescing() ;
+    std::cout << 35 ;
+    test_coalescing_padding() ;
+    std::cout << 36 ;
+    test_coalesced_block_reuse() ;
+    std::cout << 37 ;
+    test_coalescing_tail_update() ;
+    std::cout << 38 ;
+    test_coalesced_invalid_pointer() ;
+    std::cout << 39 ;
+    test_coalescing_data_integrity() ;
 }
 
 int main() {
